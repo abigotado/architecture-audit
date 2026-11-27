@@ -78,12 +78,15 @@ intact owned copy, and `manifest --provider claude` prints the manifest this
 checkout would install. After `git pull`, run `install` again to update.
 
 An update writes the new copy next to the old one, swaps them with two renames
-and then deletes the old copy, so run one install at a time per folder. If the
-process dies between the renames, the old copy stays as
+and then deletes the old copy. On macOS and Linux a lock file beside the
+destination (`.architecture-audit.lock`) makes a second install or uninstall of
+the same folder stop with exit 3 while one runs; on Windows, run one at a time.
+If the process dies between the renames, the old copy stays as
 `architecture-audit.previous` beside the destination and the next install
 stops until you look at it: rename it back if the destination is missing,
-otherwise delete it. A half-written `.architecture-audit.staging-*` folder from
-a killed install is removed by the next install.
+otherwise delete it. A half-written `.architecture-audit.staging-*` folder that
+a killed install of the same destination left is removed by the next install;
+any other folder is left alone.
 
 ## Usage
 

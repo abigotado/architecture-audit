@@ -146,6 +146,7 @@ class Installer(unittest.TestCase):
             (lambda m: m["files"].update({"../escape.md": "0" * 64}), "invalid path"),
             (lambda m: m["files"].update({"/abs.md": "0" * 64}), "invalid path"),
             (lambda m: m["files"].update({"./SKILL.md": "0" * 64}), "invalid path"),
+            (lambda m: m["files"].update({"C:/escape.md": "0" * 64}), "invalid path"),
             (lambda m: m.update({"version": True}), "unsupported version"),
         ]
         for change, message in cases:
@@ -221,17 +222,43 @@ class Installer(unittest.TestCase):
         with mock.patch.object(Path, "rename", failing_rename), self.assertRaisesRegex(OSError, "disk full"):
             installer.install(self.dest, "claude")
         self.assertEqual(self.snapshot(), before)
-        self.assertEqual(sorted(p.name for p in self.dest.parent.iterdir()), ["architecture-audit"])
+        left = sorted(p.name for p in self.dest.parent.iterdir())
+        self.assertEqual(left, [".architecture-audit.lock", "architecture-audit"])
 
-    def test_install_clears_a_killed_staging_copy_and_follows_the_umask(self) -> None:
-        leftover = self.dest.parent / ".architecture-audit.staging-old"
-        leftover.mkdir(parents=True)
-        (leftover / "SKILL.md").write_text("half written\n")
+    def test_install_clears_only_its_own_staging_leftovers_and_follows_the_umask(self) -> None:
+        parent = self.dest.parent
+        parent.mkdir(parents=True)
+        cases = {
+            "own": str(self.dest),
+            "other-destination": str(self.tmp / "elsewhere" / "architecture-audit"),
+            "no-marker": None,
+        }
+        for suffix, marker in cases.items():
+            leftover = parent / f".architecture-audit.staging-{suffix}"
+            leftover.mkdir()
+            (leftover / "SKILL.md").write_text("half written\n")
+            if marker is not None:
+                (leftover / ".architecture-audit-staging").write_text(marker)
         self.install()
-        self.assertFalse(leftover.exists())
+        remaining = sorted(p.name for p in parent.iterdir() if ".staging-" in p.name)
+        self.assertEqual(
+            remaining, [".architecture-audit.staging-no-marker", ".architecture-audit.staging-other-destination"]
+        )
+        self.assertFalse((self.dest / ".architecture-audit-staging").exists())
         umask = os.umask(0)
         os.umask(umask)
         self.assertEqual(self.dest.stat().st_mode & 0o777, 0o777 & ~umask)
+
+    @unittest.skipIf(load_installer().fcntl is None, "no advisory locks on this platform")
+    def test_a_running_install_blocks_another_one(self) -> None:
+        installer = load_installer()
+        self.dest.parent.mkdir(parents=True)
+        with installer.exclusive_lock(self.dest):
+            result = self.run_cli("install", "--provider", "claude", "--dest", str(self.dest))
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("another install or uninstall", result.stderr)
+        self.assertFalse(self.dest.exists())
+        self.install()
 
     def test_a_symlink_to_an_intact_copy_is_a_conflict(self) -> None:
         real = self.tmp / "elsewhere"

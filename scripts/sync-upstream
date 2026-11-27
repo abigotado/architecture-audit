@@ -107,7 +107,7 @@ def status(config: dict[str, Any], source: str, ref: str) -> int:
         print("  applies cleanly" if conflicts is None else f"  will conflict:\n{conflicts}")
     print("\nlocal-only changes (HEAD against the synced commit, not upstream yet):")
     print(diff_stat(synced, "HEAD", path) or "  none")
-    uncommitted = git("status", "--porcelain", "--", path).stdout.rstrip()
+    uncommitted = git("status", "--porcelain", "--untracked-files=all", "--", path).stdout.rstrip()
     if uncommitted:
         print(f"\nuncommitted changes under {path}:\n{uncommitted}")
     return 0

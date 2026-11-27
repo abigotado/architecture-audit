@@ -14,6 +14,7 @@ Somnio CLI does; for Codex the tiers stay as written.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -21,11 +22,20 @@ import re
 import shutil
 import sys
 import tempfile
-from pathlib import Path, PurePosixPath
+from collections.abc import Iterator
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+try:
+    import fcntl
+except ImportError:  # Windows has no fcntl; the README asks for one install at a time there
+    fcntl = None  # type: ignore[assignment]  # optional module, checked before use
 
 SKILL = "architecture-audit"
 MANIFEST_NAME = f".{SKILL}-manifest.json"
 MANIFEST_VERSION = 1
+# Written first into a staging copy and removed before it goes live: it names the
+# destination, so only this installer's own leftovers for it are ever deleted.
+STAGING_MARKER = f".{SKILL}-staging"
 SOURCE = Path(__file__).resolve().parent.parent / "skills" / SKILL
 # Kept in this repository and in upstream, but never installed: the skill's
 # own test suite and the IDE workflow file other installers handle.
@@ -89,6 +99,8 @@ def validate_path(path: str) -> None:
         or str(pure) != path
         or ".." in pure.parts
         or "\\" in path
+        or ":" in path
+        or PureWindowsPath(path).anchor
         or path == MANIFEST_NAME
     ):
         raise ConflictError(f"manifest lists an invalid path: {path!r}")
@@ -161,44 +173,78 @@ def write_tree(target: Path, files: dict[str, bytes], manifest: Manifest) -> Non
     (target / MANIFEST_NAME).write_bytes(manifest_bytes(manifest))
 
 
+@contextlib.contextmanager
+def exclusive_lock(destination: Path) -> Iterator[None]:
+    """Hold the per-destination lock, or fail at once if another install holds it."""
+    with open(destination.with_name(f".{destination.name}.lock"), "a") as handle:
+        if fcntl is not None:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ConflictError(f"another install or uninstall of {destination} is running") from error
+        yield
+
+
+def clear_staging_leftovers(destination: Path) -> None:
+    """Remove staging copies a killed install of this destination left; they hold a SKILL.md an agent may load."""
+    for leftover in destination.parent.glob(f".{destination.name}.staging-*"):
+        marker = leftover / STAGING_MARKER
+        if leftover.is_symlink() or not leftover.is_dir() or marker.is_symlink() or not marker.is_file():
+            continue
+        if marker.read_text(encoding="utf-8") == str(destination):
+            shutil.rmtree(leftover)
+
+
 def install(destination: Path, provider: str, dry_run: bool = False) -> str:
     files = canonical_files(provider)
     desired = build_manifest(files)
-    backup = destination.with_name(destination.name + ".previous")
+    if dry_run:
+        return plan_install(destination, desired, len(files)) or f"up to date: {destination}"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_lock(destination):
+        plan = plan_install(destination, desired, len(files))
+        if plan is None:
+            return f"up to date: {destination}"
+        exists = plan.startswith("would update")
+        clear_staging_leftovers(destination)
+        staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.staging-", dir=destination.parent))
+        try:
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(staging, 0o777 & ~umask)
+            (staging / STAGING_MARKER).write_text(str(destination), encoding="utf-8")
+            write_tree(staging, files, desired)
+            (staging / STAGING_MARKER).unlink()
+            if exists:
+                verify_owned(destination)
+                destination.rename(backup_of(destination))
+                try:
+                    staging.rename(destination)
+                except OSError:
+                    backup_of(destination).rename(destination)
+                    raise
+                shutil.rmtree(backup_of(destination))
+            else:
+                staging.rename(destination)
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging)
+    return f"{'updated' if exists else 'installed'}: {destination} ({len(files)} files)"
+
+
+def backup_of(destination: Path) -> Path:
+    return destination.with_name(destination.name + ".previous")
+
+
+def plan_install(destination: Path, desired: Manifest, count: int) -> str | None:
+    """What an install would do, or None when the destination is already current."""
+    backup = backup_of(destination)
     if backup.exists() or backup.is_symlink():
         raise ConflictError(f"{backup} is left from an interrupted install; inspect and remove it")
     exists = destination.exists() or destination.is_symlink()
     if exists and verify_owned(destination) == desired:
-        return f"up to date: {destination}"
-    action = "update" if exists else "install"
-    if dry_run:
-        return f"would {action}: {destination} ({len(files)} files)"
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    # A killed install leaves its staging copy, which holds a SKILL.md an agent may load.
-    for leftover in destination.parent.glob(f".{SKILL}.staging-*"):
-        if leftover.is_dir() and not leftover.is_symlink():
-            shutil.rmtree(leftover)
-    staging = Path(tempfile.mkdtemp(prefix=f".{SKILL}.staging-", dir=destination.parent))
-    umask = os.umask(0)
-    os.umask(umask)
-    os.chmod(staging, 0o777 & ~umask)
-    try:
-        write_tree(staging, files, desired)
-        if exists:
-            verify_owned(destination)
-            destination.rename(backup)
-            try:
-                staging.rename(destination)
-            except OSError:
-                backup.rename(destination)
-                raise
-            shutil.rmtree(backup)
-        else:
-            staging.rename(destination)
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
-    return f"{'updated' if exists else 'installed'}: {destination} ({len(files)} files)"
+        return None
+    return f"would {'update' if exists else 'install'}: {destination} ({count} files)"
 
 
 def verify(destination: Path, provider: str) -> tuple[int, str]:
@@ -213,7 +259,9 @@ def uninstall(destination: Path, dry_run: bool = False) -> str:
     verify_owned(destination)
     if dry_run:
         return f"would remove: {destination}"
-    shutil.rmtree(destination)
+    with exclusive_lock(destination):
+        verify_owned(destination)
+        shutil.rmtree(destination)
     return f"removed: {destination}"
 
 
