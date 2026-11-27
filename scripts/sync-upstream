@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Sync skills/architecture-audit with somnio-ai-tools in both directions.
+
+  status    fetch upstream and report incoming and local-only changes (changes nothing)
+  pull      apply upstream changes made since the last sync, with a three-way merge
+  outgoing  write the local-only changes as a patch that applies at the upstream root
+
+`upstream.json` records the upstream repository, ref, the skill path (the same
+in both repositories) and `synced_commit`, the upstream commit last pulled.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG = ROOT / "upstream.json"
+REMOTE = "upstream"
+
+
+class SyncError(Exception):
+    """A state the sync refuses to work from."""
+
+
+def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False)
+    if check and result.returncode != 0:
+        raise SyncError(f"git {' '.join(args)} failed:\n{result.stderr.strip()}")
+    return result
+
+
+def load_config() -> dict[str, Any]:
+    config: dict[str, Any] = json.loads(CONFIG.read_text(encoding="utf-8"))
+    for key in ("repository", "ref", "path", "synced_commit"):
+        if not isinstance(config.get(key), str) or not config[key]:
+            raise SyncError(f"upstream.json lacks {key!r}")
+    return config
+
+
+def default_source(config: dict[str, Any]) -> str:
+    remotes = git("remote").stdout.split()
+    return REMOTE if REMOTE in remotes else str(config["repository"])
+
+
+def fetch(source: str, ref: str, synced: str) -> str:
+    git("fetch", "--no-tags", "--quiet", source, ref)
+    fetched = git("rev-parse", "FETCH_HEAD^{commit}").stdout.strip()
+    if git("cat-file", "-e", f"{synced}^{{commit}}", check=False).returncode != 0:
+        raise SyncError(f"synced commit {synced} is not in the fetched history of {source} {ref}")
+    if git("merge-base", "--is-ancestor", synced, fetched, check=False).returncode != 0:
+        raise SyncError(f"{source} {ref} ({fetched[:12]}) does not contain synced commit {synced[:12]}")
+    return fetched
+
+
+def diff_stat(base: str, target: str | None, path: str) -> str:
+    args = ["diff", "--stat=200", base] + ([target] if target else []) + ["--", path]
+    return git(*args).stdout.rstrip()
+
+
+def require_clean(path: str) -> None:
+    dirty = git("status", "--porcelain", "--", path, CONFIG.name).stdout.strip()
+    if dirty:
+        raise SyncError(f"commit or stash local changes first:\n{dirty}")
+
+
+def trial_apply(patch: str) -> str | None:
+    """Three-way apply into a scratch copy of the index; the conflict report, or None if clean."""
+    with tempfile.TemporaryDirectory(prefix="sync-upstream-") as scratch:
+        index = Path(scratch) / "index"
+        index.write_bytes((ROOT / git("rev-parse", "--git-path", "index").stdout.strip()).read_bytes())
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "apply", "--cached", "--3way"],
+            input=patch,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=dict(os.environ, GIT_INDEX_FILE=str(index)),
+        )
+    return None if result.returncode == 0 else (result.stderr.strip() or "conflicts")
+
+
+def status(config: dict[str, Any], source: str, ref: str) -> int:
+    path, synced = config["path"], config["synced_commit"]
+    fetched = fetch(source, ref, synced)
+    print(f"upstream {source} {ref} at {fetched[:12]}; synced at {synced[:12]}")
+    incoming = diff_stat(synced, fetched, path)
+    print("\nincoming upstream changes since the last sync:")
+    print(incoming or "  none")
+    if incoming:
+        conflicts = trial_apply(git("diff", "--binary", synced, fetched, "--", path).stdout)
+        print("  applies cleanly" if conflicts is None else f"  will conflict:\n{conflicts}")
+    print("\nlocal-only changes (HEAD against the synced commit, not upstream yet):")
+    print(diff_stat(synced, "HEAD", path) or "  none")
+    uncommitted = git("status", "--porcelain", "--", path).stdout.rstrip()
+    if uncommitted:
+        print(f"\nuncommitted changes under {path}:\n{uncommitted}")
+    return 0
+
+
+def pull(config: dict[str, Any], source: str, ref: str) -> int:
+    path, synced = config["path"], config["synced_commit"]
+    require_clean(path)
+    fetched = fetch(source, ref, synced)
+    patch = git("diff", "--binary", synced, fetched, "--", path).stdout
+    conflicted = False
+    if patch:
+        applied = subprocess.run(
+            ["git", "-C", str(ROOT), "apply", "--3way"], input=patch, capture_output=True, text=True, check=False
+        )
+        conflicted = applied.returncode != 0
+        if conflicted:
+            print(applied.stderr.strip(), file=sys.stderr)
+    config["synced_commit"] = fetched
+    CONFIG.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    git("add", CONFIG.name)
+    summary = f"sync {path} with upstream {fetched[:12]}"
+    if conflicted:
+        print(f"conflicts: resolve them under {path}, `git add` the files, then commit ({summary})", file=sys.stderr)
+        return 1
+    print("nothing to apply; synced commit advanced" if not patch else "applied cleanly and staged")
+    print(f"review with `git diff --cached`, then commit: {summary}")
+    return 0
+
+
+def outgoing(config: dict[str, Any], source: str, ref: str, output: Path) -> int:
+    path, synced = config["path"], config["synced_commit"]
+    fetched = fetch(source, ref, synced)
+    patch = git("diff", "--binary", synced, "HEAD", "--", path).stdout
+    if not patch:
+        print(f"no local-only changes against synced upstream {synced[:12]}")
+        return 0
+    output.write_text(patch, encoding="utf-8")
+    print(f"wrote {output}, local-only changes against synced upstream {synced[:12]}:")
+    print(diff_stat(synced, "HEAD", path))
+    if git("diff", "--quiet", synced, fetched, "--", path, check=False).returncode != 0:
+        print(f"note: upstream changed {path} since {synced[:12]}; run `pull` first for a patch against {fetched[:12]}")
+    print("apply it in a somnio-ai-tools checkout, on a new branch from main: git apply --3way <patch>")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    root = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    root.add_argument(
+        "--source", help="remote name, URL or local path (default: remote 'upstream', else upstream.json)"
+    )
+    root.add_argument("--ref", help="upstream ref to sync with (default: upstream.json ref)")
+    commands = root.add_subparsers(dest="command", required=True)
+    commands.add_parser("status", help="report incoming and local-only changes; changes nothing")
+    commands.add_parser("pull", help="apply upstream changes since the last sync")
+    out = commands.add_parser("outgoing", help="write local-only changes as a patch for upstream")
+    out.add_argument("--output", type=Path, required=True, help="patch file to write")
+    args = root.parse_args(argv)
+    try:
+        config = load_config()
+        source = args.source or default_source(config)
+        ref = args.ref or config["ref"]
+        if args.command == "status":
+            return status(config, source, ref)
+        if args.command == "pull":
+            return pull(config, source, ref)
+        return outgoing(config, source, ref, args.output)
+    except SyncError as error:
+        print(f"sync-upstream: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
