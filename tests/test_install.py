@@ -260,6 +260,16 @@ class Installer(unittest.TestCase):
         self.assertFalse(self.dest.exists())
         self.install()
 
+    @unittest.skipIf(load_installer().fcntl is None, "no advisory locks on this platform")
+    def test_an_uninstall_while_an_install_holds_the_lock_stops(self) -> None:
+        installer = load_installer()
+        self.dest.parent.mkdir(parents=True)
+        with installer.exclusive_lock(self.dest):
+            result = self.run_cli("uninstall", "--provider", "claude", "--dest", str(self.dest))
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("another install or uninstall", result.stderr)
+        self.assertEqual(self.run_cli("uninstall", "--provider", "claude", "--dest", str(self.dest)).returncode, 0)
+
     def test_a_symlink_to_an_intact_copy_is_a_conflict(self) -> None:
         real = self.tmp / "elsewhere"
         self.assertEqual(self.run_cli("install", "--provider", "claude", "--dest", str(real)).returncode, 0)

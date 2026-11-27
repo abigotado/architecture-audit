@@ -254,12 +254,16 @@ def verify(destination: Path, provider: str) -> tuple[int, str]:
 
 
 def uninstall(destination: Path, dry_run: bool = False) -> str:
-    if not (destination.exists() or destination.is_symlink()):
-        return f"not installed: {destination}"
-    verify_owned(destination)
     if dry_run:
+        if not (destination.exists() or destination.is_symlink()):
+            return f"not installed: {destination}"
+        verify_owned(destination)
         return f"would remove: {destination}"
+    if not destination.parent.is_dir():
+        return f"not installed: {destination}"
     with exclusive_lock(destination):
+        if not (destination.exists() or destination.is_symlink()):
+            return f"not installed: {destination}"
         verify_owned(destination)
         shutil.rmtree(destination)
     return f"removed: {destination}"
