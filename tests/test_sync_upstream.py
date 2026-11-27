@@ -13,8 +13,10 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "sync-upstream"
 SKILL_PATH = "skills/architecture-audit"
+# No inherited GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE: run from a git hook, they
+# would point these throwaway repositories at the repository being tested.
 ENV = dict(
-    os.environ,
+    {key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
     GIT_CONFIG_GLOBAL=os.devnull,
     GIT_CONFIG_NOSYSTEM="1",
     GIT_AUTHOR_NAME="Ann",
@@ -129,6 +131,56 @@ class SyncUpstream(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("commit or stash", result.stderr)
         self.assertEqual((self.read("SKILL.md"), self.synced()), ("work in progress\n", self.base))
+
+    def test_pull_that_cannot_apply_changes_nothing(self) -> None:
+        commit(self.fork, {"references/standard.md": "rule one\nlocal rule\n"}, "local rule")
+        git(self.upstream, "rm", "-q", f"{SKILL_PATH}/references/standard.md")
+        commit(self.upstream, {"SKILL.md": "skill\nline two\nline three\n"}, "drop the standard, extend the skill")
+        result = self.sync("pull")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("did not apply and nothing was changed", result.stderr)
+        self.assertEqual((self.synced(), git(self.fork, "status", "--porcelain")), (self.base, ""))
+        self.assertEqual(self.read("SKILL.md"), BASE["SKILL.md"])
+
+    def test_pull_blocked_by_an_ignored_file_changes_nothing(self) -> None:
+        (self.fork / ".gitignore").write_text("*.patch\n")
+        commit(self.fork, {}, "ignore patches")
+        write(self.fork, {"references/fix.patch": "mine\n"})
+        commit(self.upstream, {"references/fix.patch": "upstream\n"}, "upstream adds a file")
+        result = self.sync("pull")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual((self.synced(), self.read("references/fix.patch")), (self.base, "mine\n"))
+        self.assertEqual(git(self.fork, "status", "--porcelain"), "")
+
+    def test_pull_refuses_untracked_files_and_a_dirty_upstream_json(self) -> None:
+        commit(self.upstream, {"SKILL.md": "skill\nupstream fix\n"}, "upstream fix")
+        git(self.fork, "config", "status.showUntrackedFiles", "no")
+        for dirty in (
+            lambda: write(self.fork, {"references/new/notes.md": "draft\n"}),
+            lambda: (self.fork / "upstream.json").write_text((self.fork / "upstream.json").read_text() + "\n"),
+        ):
+            with self.subTest():
+                git(self.fork, "reset", "-q", "--hard")
+                git(self.fork, "clean", "-qfd")
+                dirty()
+                result = self.sync("pull")
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("commit or stash", result.stderr)
+                self.assertEqual(self.read("SKILL.md"), BASE["SKILL.md"])
+
+    def test_outgoing_keeps_crlf_lines_and_notes_uncommitted_edits(self) -> None:
+        crlf = self.fork / SKILL_PATH / "references" / "windows.md"
+        crlf.write_bytes(b"first\r\nsecond\r\n")
+        git(self.fork, "add", "-A")
+        git(self.fork, "commit", "-q", "-m", "crlf file")
+        write(self.fork, {"SKILL.md": "uncommitted\n"})
+        patch = self.fork.parent / "out.patch"
+        result = self.sync("outgoing", "--output", str(patch))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("not in the patch", result.stdout)
+        subprocess.run(["git", "-C", str(self.upstream), "apply", str(patch)], check=True, env=ENV)
+        self.assertEqual((self.upstream / SKILL_PATH / "references" / "windows.md").read_bytes(), crlf.read_bytes())
+        self.assertEqual((self.upstream / SKILL_PATH / "SKILL.md").read_text(), BASE["SKILL.md"])
 
     def test_outgoing_patch_carries_only_local_changes_onto_a_moved_upstream(self) -> None:
         commit(self.fork, {"SKILL.md": "skill\nlocal fix\n", "references/new.md": "new\n"}, "local fix")

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -11,11 +13,22 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
+from typing import Any
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 INSTALLER = REPO / "scripts" / "install.py"
 SKILL = REPO / "skills" / "architecture-audit"
 MANIFEST = ".architecture-audit-manifest.json"
+
+
+def load_installer() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("install_script", INSTALLER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def expected_files() -> set[str]:
@@ -107,7 +120,7 @@ class Installer(unittest.TestCase):
     def test_unlisted_and_missing_entries_are_conflicts(self) -> None:
         cases: list[tuple[Callable[[Path], object], str]] = [
             (lambda d: (d / "notes.md").write_text("mine\n"), "unlisted file: notes.md"),
-            (lambda d: (d / "extra").mkdir(), "unlisted directory: extra"),
+            (lambda d: (d / "extra").mkdir(), "unlisted directory or a link: extra"),
             (lambda d: (d / "SKILL.md").unlink(), "missing a file: SKILL.md"),
         ]
         for change, message in cases:
@@ -128,15 +141,97 @@ class Installer(unittest.TestCase):
         self.assertIn("not installed by this tool", result.stderr)
         self.assertEqual((self.dest / "SKILL.md").read_text(), "someone else's skill\n")
 
-    def test_a_manifest_path_outside_the_skill_is_rejected(self) -> None:
+    def test_manifest_paths_outside_or_unnormalised_and_odd_versions_are_rejected(self) -> None:
+        cases: list[tuple[Callable[[dict[str, Any]], object], str]] = [
+            (lambda m: m["files"].update({"../escape.md": "0" * 64}), "invalid path"),
+            (lambda m: m["files"].update({"/abs.md": "0" * 64}), "invalid path"),
+            (lambda m: m["files"].update({"./SKILL.md": "0" * 64}), "invalid path"),
+            (lambda m: m.update({"version": True}), "unsupported version"),
+        ]
+        for change, message in cases:
+            with self.subTest(message):
+                if self.dest.exists():
+                    shutil.rmtree(self.dest)
+                self.install()
+                manifest = json.loads((self.dest / MANIFEST).read_text())
+                change(manifest)
+                (self.dest / MANIFEST).write_text(json.dumps(manifest))
+                result = self.run_cli("uninstall", "--provider", "claude", "--dest", str(self.dest))
+                self.assertEqual(result.returncode, 3)
+                self.assertIn(message, result.stderr)
+                self.assertTrue(self.dest.exists())
+
+    def test_links_inside_an_installed_copy_are_conflicts(self) -> None:
+        for name in ("SKILL.md", "agents"):
+            with self.subTest(name):
+                if self.dest.exists():
+                    shutil.rmtree(self.dest)
+                self.install()
+                target = self.tmp / f"linked-{name}"
+                shutil.move(self.dest / name, target)
+                (self.dest / name).symlink_to(target, target_is_directory=target.is_dir())
+                self.assertEqual(self.run_cli("verify", "--provider", "claude", "--dest", str(self.dest)).returncode, 3)
+                result = self.run_cli("uninstall", "--provider", "claude", "--dest", str(self.dest))
+                self.assertEqual(result.returncode, 3)
+                self.assertTrue(target.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any directory")
+    def test_a_directory_that_cannot_be_listed_is_a_conflict(self) -> None:
         self.install()
-        manifest = json.loads((self.dest / MANIFEST).read_text())
-        manifest["files"]["../escape.md"] = "0" * 64
-        (self.dest / MANIFEST).write_text(json.dumps(manifest))
-        result = self.run_cli("uninstall", "--provider", "claude", "--dest", str(self.dest))
+        references = self.dest / "references"
+        (references / "planted.md").write_text("unlisted\n")
+        references.chmod(0o100)
+        self.addCleanup(references.chmod, 0o755)
+        result = self.run_cli("verify", "--provider", "claude", "--dest", str(self.dest))
         self.assertEqual(result.returncode, 3)
-        self.assertIn("invalid path", result.stderr)
-        self.assertTrue(self.dest.exists())
+        self.assertIn("cannot be fully read", result.stderr)
+
+    def test_a_symlink_in_the_source_is_refused(self) -> None:
+        installer = load_installer()
+        source = self.tmp / "source"
+        source.mkdir()
+        (source / "SKILL.md").write_text("skill\n")
+        (source / "secret.md").symlink_to(self.tmp / "outside.md")
+        (self.tmp / "outside.md").write_text("not part of the skill\n")
+        with self.assertRaisesRegex(installer.ConflictError, "symlink: secret.md"):
+            installer.canonical_files("claude", source)
+
+    def test_crlf_agent_files_get_their_tier_resolved(self) -> None:
+        installer = load_installer()
+        source = self.tmp / "source"
+        (source / "agents").mkdir(parents=True)
+        (source / "SKILL.md").write_text("skill\n")
+        (source / "agents" / "a.md").write_bytes(b"---\r\nmodel: frontier\r\n---\r\n")
+        files = installer.canonical_files("claude", source)
+        self.assertEqual(files["agents/a.md"], b"---\r\nmodel: opus\r\n---\r\n")
+
+    def test_a_failed_swap_restores_the_previous_copy(self) -> None:
+        self.install()
+        (self.dest / "SKILL.md").write_text("older release\n")
+        self.rewrite_manifest()
+        before = self.snapshot()
+        installer = load_installer()
+        real_rename = Path.rename
+
+        def failing_rename(self_path: Path, target: Path) -> Path:
+            if self_path.name.startswith(".architecture-audit.staging-"):
+                raise OSError("disk full")
+            return real_rename(self_path, target)
+
+        with mock.patch.object(Path, "rename", failing_rename), self.assertRaisesRegex(OSError, "disk full"):
+            installer.install(self.dest, "claude")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(sorted(p.name for p in self.dest.parent.iterdir()), ["architecture-audit"])
+
+    def test_install_clears_a_killed_staging_copy_and_follows_the_umask(self) -> None:
+        leftover = self.dest.parent / ".architecture-audit.staging-old"
+        leftover.mkdir(parents=True)
+        (leftover / "SKILL.md").write_text("half written\n")
+        self.install()
+        self.assertFalse(leftover.exists())
+        umask = os.umask(0)
+        os.umask(umask)
+        self.assertEqual(self.dest.stat().st_mode & 0o777, 0o777 & ~umask)
 
     def test_a_symlink_to_an_intact_copy_is_a_conflict(self) -> None:
         real = self.tmp / "elsewhere"

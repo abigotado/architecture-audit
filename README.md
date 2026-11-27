@@ -71,10 +71,19 @@ python3 scripts/install.py verify --provider claude
 ```
 
 `verify` exits 0 when the copy is intact and matches this checkout, 1 when it
-is intact but from another version, and 3 when it is not an intact owned copy.
-`uninstall` removes an intact owned copy, and `manifest --provider claude`
-prints the manifest this checkout would install. After `git pull`, run
-`install` again to update.
+is intact but from another version or for the other provider, 3 when it is not
+an intact owned copy (a link, a missing, changed or extra file, or a directory
+it cannot read), and 4 on any other file system error. `uninstall` removes an
+intact owned copy, and `manifest --provider claude` prints the manifest this
+checkout would install. After `git pull`, run `install` again to update.
+
+An update writes the new copy next to the old one, swaps them with two renames
+and then deletes the old copy, so run one install at a time per folder. If the
+process dies between the renames, the old copy stays as
+`architecture-audit.previous` beside the destination and the next install
+stops until you look at it: rename it back if the destination is missing,
+otherwise delete it. A half-written `.architecture-audit.staging-*` folder from
+a killed install is removed by the next install.
 
 ## Usage
 
@@ -133,10 +142,14 @@ three-way merge and advances `synced_commit`:
 scripts/sync-upstream pull
 ```
 
-The skill directory and `upstream.json` must have no uncommitted changes. A
-clean result is staged for review with `git diff --cached`; on a conflict the
-files carry conflict markers to resolve before committing. Run the tests and
-commit.
+The skill directory and `upstream.json` must have no uncommitted or untracked
+changes. A clean result is staged for review with `git diff --cached`; on a
+conflict (exit 1) the files carry conflict markers to resolve before
+committing. Run the tests and commit. When the changes cannot be applied at
+all, for example upstream deleted a file edited here or an ignored file is in
+the way, `pull` exits 2 and changes nothing, `synced_commit` included; it
+prints the `git diff` that shows the upstream changes so you can apply them by
+hand and then set `synced_commit` yourself.
 
 **Here to upstream.** Writes the local-only changes as a patch that applies at
 the root of a Somnio AI Tools checkout:

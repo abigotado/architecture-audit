@@ -1,4 +1,4 @@
 mypy==2.4.1
 pytest==9.2.0
-pytest-randomly==5.1.0
+pytest-randomly==4.1.0  # 5.x needs Python 3.11; CI also runs 3.10
 ruff==0.17.6

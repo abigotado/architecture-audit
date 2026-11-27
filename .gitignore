@@ -6,4 +6,3 @@ __pycache__/
 .venv/
 .DS_Store
 *.patch
-.handoff.md

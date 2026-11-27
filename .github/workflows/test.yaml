@@ -46,5 +46,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/install.py install --dest "$RUNNER_TEMP/skills/architecture-audit"
-          python scripts/install.py verify --dest "$RUNNER_TEMP/skills/architecture-audit"
+          for provider in claude codex; do
+            dest="$RUNNER_TEMP/$provider/architecture-audit"
+            python scripts/install.py install --provider "$provider" --dest "$dest"
+            python scripts/install.py verify --provider "$provider" --dest "$dest"
+          done

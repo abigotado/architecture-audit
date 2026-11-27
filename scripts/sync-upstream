@@ -36,8 +36,24 @@ def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return result
 
 
+def git_patch(*args: str) -> bytes:
+    """A diff as bytes, so CRLF and binary content survive unchanged."""
+    result = subprocess.run(["git", "-C", str(ROOT), "diff", "--binary", *args], capture_output=True, check=False)
+    if result.returncode != 0:
+        raise SyncError(f"git diff {' '.join(args)} failed:\n{result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def apply_patch(patch: bytes, *flags: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(ROOT), "apply", *flags], input=patch, capture_output=True, check=False, env=env
+    )
+
+
 def load_config() -> dict[str, Any]:
-    config: dict[str, Any] = json.loads(CONFIG.read_text(encoding="utf-8"))
+    config = json.loads(CONFIG.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise SyncError("upstream.json is not a JSON object")
     for key in ("repository", "ref", "path", "synced_commit"):
         if not isinstance(config.get(key), str) or not config[key]:
             raise SyncError(f"upstream.json lacks {key!r}")
@@ -65,25 +81,18 @@ def diff_stat(base: str, target: str | None, path: str) -> str:
 
 
 def require_clean(path: str) -> None:
-    dirty = git("status", "--porcelain", "--", path, CONFIG.name).stdout.strip()
+    dirty = git("status", "--porcelain", "--untracked-files=all", "--", path, CONFIG.name).stdout.strip()
     if dirty:
         raise SyncError(f"commit or stash local changes first:\n{dirty}")
 
 
-def trial_apply(patch: str) -> str | None:
+def trial_apply(patch: bytes) -> str | None:
     """Three-way apply into a scratch copy of the index; the conflict report, or None if clean."""
     with tempfile.TemporaryDirectory(prefix="sync-upstream-") as scratch:
         index = Path(scratch) / "index"
         index.write_bytes((ROOT / git("rev-parse", "--git-path", "index").stdout.strip()).read_bytes())
-        result = subprocess.run(
-            ["git", "-C", str(ROOT), "apply", "--cached", "--3way"],
-            input=patch,
-            capture_output=True,
-            text=True,
-            check=False,
-            env=dict(os.environ, GIT_INDEX_FILE=str(index)),
-        )
-    return None if result.returncode == 0 else (result.stderr.strip() or "conflicts")
+        result = apply_patch(patch, "--cached", "--3way", env=dict(os.environ, GIT_INDEX_FILE=str(index)))
+    return None if result.returncode == 0 else (result.stderr.decode(errors="replace").strip() or "conflicts")
 
 
 def status(config: dict[str, Any], source: str, ref: str) -> int:
@@ -94,7 +103,7 @@ def status(config: dict[str, Any], source: str, ref: str) -> int:
     print("\nincoming upstream changes since the last sync:")
     print(incoming or "  none")
     if incoming:
-        conflicts = trial_apply(git("diff", "--binary", synced, fetched, "--", path).stdout)
+        conflicts = trial_apply(git_patch(synced, fetched, "--", path))
         print("  applies cleanly" if conflicts is None else f"  will conflict:\n{conflicts}")
     print("\nlocal-only changes (HEAD against the synced commit, not upstream yet):")
     print(diff_stat(synced, "HEAD", path) or "  none")
@@ -108,15 +117,20 @@ def pull(config: dict[str, Any], source: str, ref: str) -> int:
     path, synced = config["path"], config["synced_commit"]
     require_clean(path)
     fetched = fetch(source, ref, synced)
-    patch = git("diff", "--binary", synced, fetched, "--", path).stdout
+    patch = git_patch(synced, fetched, "--", path)
     conflicted = False
     if patch:
-        applied = subprocess.run(
-            ["git", "-C", str(ROOT), "apply", "--3way"], input=patch, capture_output=True, text=True, check=False
-        )
-        conflicted = applied.returncode != 0
-        if conflicted:
-            print(applied.stderr.strip(), file=sys.stderr)
+        applied = apply_patch(patch, "--3way")
+        if applied.returncode != 0:
+            report = applied.stderr.decode(errors="replace").strip()
+            if not git("ls-files", "--unmerged", "--", path).stdout.strip():
+                raise SyncError(
+                    f"upstream changes did not apply and nothing was changed:\n{report}\n"
+                    f"see them with `git diff {synced[:12]} {fetched[:12]} -- {path}`, apply them by hand, "
+                    f"then set synced_commit in {CONFIG.name} to {fetched}"
+                )
+            conflicted = True
+            print(report, file=sys.stderr)
     config["synced_commit"] = fetched
     CONFIG.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     git("add", CONFIG.name)
@@ -132,11 +146,14 @@ def pull(config: dict[str, Any], source: str, ref: str) -> int:
 def outgoing(config: dict[str, Any], source: str, ref: str, output: Path) -> int:
     path, synced = config["path"], config["synced_commit"]
     fetched = fetch(source, ref, synced)
-    patch = git("diff", "--binary", synced, "HEAD", "--", path).stdout
+    patch = git_patch(synced, "HEAD", "--", path)
+    uncommitted = git("status", "--porcelain", "--untracked-files=all", "--", path).stdout.rstrip()
+    if uncommitted:
+        print(f"note: uncommitted changes under {path} are not in the patch:\n{uncommitted}")
     if not patch:
         print(f"no local-only changes against synced upstream {synced[:12]}")
         return 0
-    output.write_text(patch, encoding="utf-8")
+    output.write_bytes(patch)
     print(f"wrote {output}, local-only changes against synced upstream {synced[:12]}:")
     print(diff_stat(synced, "HEAD", path))
     if git("diff", "--quiet", synced, fetched, "--", path, check=False).returncode != 0:
@@ -166,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "pull":
             return pull(config, source, ref)
         return outgoing(config, source, ref, args.output)
-    except SyncError as error:
+    except (SyncError, OSError, ValueError) as error:
         print(f"sync-upstream: {error}", file=sys.stderr)
         return 2
 

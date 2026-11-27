@@ -32,7 +32,7 @@ SOURCE = Path(__file__).resolve().parent.parent / "skills" / SKILL
 EXCLUDED_TOP_LEVEL = frozenset({"tests", ".agent"})
 EXCLUDED_NAMES = frozenset({"__pycache__", ".DS_Store"})
 DIGEST = re.compile(r"[0-9a-f]{64}")
-MODEL_LINE = re.compile(rb"^([ \t]*model:[ \t]*)(cheap|mid|frontier)([ \t]*)$", re.MULTILINE)
+MODEL_LINE = re.compile(rb"^([ \t]*model:[ \t]*)(cheap|mid|frontier)([ \t\r]*)$", re.MULTILINE)
 MODEL_TIERS: dict[str, dict[bytes, bytes] | None] = {
     "claude": {b"cheap": b"haiku", b"mid": b"sonnet", b"frontier": b"opus"},
     "codex": None,
@@ -41,6 +41,7 @@ PROVIDER_HOME = {"claude": ".claude", "codex": ".agents"}
 
 EXIT_OUTDATED = 1
 EXIT_CONFLICT = 3
+EXIT_ERROR = 4
 
 Manifest = dict[str, str]
 
@@ -101,7 +102,8 @@ def read_manifest(destination: Path) -> Manifest:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ConflictError(f"{path} is unreadable: {error}") from error
-    if not isinstance(document, dict) or document.get("version") != MANIFEST_VERSION:
+    version = document.get("version") if isinstance(document, dict) else None
+    if type(version) is not int or version != MANIFEST_VERSION:
         raise ConflictError(f"{path} has an unsupported version")
     files = document.get("files")
     if not isinstance(files, dict) or not files:
@@ -115,6 +117,10 @@ def read_manifest(destination: Path) -> Manifest:
     return result
 
 
+def raise_error(error: OSError) -> None:
+    raise error
+
+
 def verify_owned(destination: Path) -> Manifest:
     """The manifest of an intact owned copy; ConflictError for anything else."""
     if destination.is_symlink() or not destination.is_dir():
@@ -122,27 +128,28 @@ def verify_owned(destination: Path) -> Manifest:
     manifest = read_manifest(destination)
     allowed_dirs = {PurePosixPath(name).parent for name in manifest}
     allowed_dirs |= {parent for name in allowed_dirs for parent in name.parents}
-    for root, dirs, names in os.walk(destination):
-        base = Path(root)
-        for name in dirs:
-            entry = base / name
-            relative = PurePosixPath(entry.relative_to(destination).as_posix())
-            if entry.is_symlink() or relative not in allowed_dirs:
-                raise ConflictError(f"{destination} holds an unlisted directory: {relative}")
-        for name in names:
-            entry = base / name
-            relative_name = entry.relative_to(destination).as_posix()
-            if relative_name == MANIFEST_NAME:
-                continue
-            if relative_name not in manifest:
-                raise ConflictError(f"{destination} holds an unlisted file: {relative_name}")
+    try:
+        for root, dirs, names in os.walk(destination, onerror=raise_error):
+            base = Path(root)
+            for name in dirs:
+                entry = base / name
+                relative = PurePosixPath(entry.relative_to(destination).as_posix())
+                if entry.is_symlink() or relative not in allowed_dirs:
+                    raise ConflictError(f"{destination} holds an unlisted directory or a link: {relative}")
+            for name in names:
+                relative_name = (base / name).relative_to(destination).as_posix()
+                if relative_name != MANIFEST_NAME and relative_name not in manifest:
+                    raise ConflictError(f"{destination} holds an unlisted file: {relative_name}")
+        for name, digest in manifest.items():
+            entry = destination / name
+            if not entry.exists() and not entry.is_symlink():
+                raise ConflictError(f"{destination} is missing a file: {name}")
             if entry.is_symlink() or not entry.is_file():
-                raise ConflictError(f"{destination} holds a non-regular file: {relative_name}")
-            if hashlib.sha256(entry.read_bytes()).hexdigest() != manifest[relative_name]:
-                raise ConflictError(f"{destination} has a modified file: {relative_name}")
-    for name in manifest:
-        if not (destination / name).is_file():
-            raise ConflictError(f"{destination} is missing a file: {name}")
+                raise ConflictError(f"{destination} holds a non-regular file: {name}")
+            if hashlib.sha256(entry.read_bytes()).hexdigest() != digest:
+                raise ConflictError(f"{destination} has a modified file: {name}")
+    except OSError as error:
+        raise ConflictError(f"{destination} cannot be fully read: {error}") from error
     return manifest
 
 
@@ -167,7 +174,14 @@ def install(destination: Path, provider: str, dry_run: bool = False) -> str:
     if dry_run:
         return f"would {action}: {destination} ({len(files)} files)"
     destination.parent.mkdir(parents=True, exist_ok=True)
+    # A killed install leaves its staging copy, which holds a SKILL.md an agent may load.
+    for leftover in destination.parent.glob(f".{SKILL}.staging-*"):
+        if leftover.is_dir() and not leftover.is_symlink():
+            shutil.rmtree(leftover)
     staging = Path(tempfile.mkdtemp(prefix=f".{SKILL}.staging-", dir=destination.parent))
+    umask = os.umask(0)
+    os.umask(umask)
+    os.chmod(staging, 0o777 & ~umask)
     try:
         write_tree(staging, files, desired)
         if exists:
@@ -251,6 +265,9 @@ def main(argv: list[str] | None = None) -> int:
     except ConflictError as error:
         print(f"conflict: {error}", file=sys.stderr)
         return EXIT_CONFLICT
+    except OSError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_ERROR
 
 
 if __name__ == "__main__":
