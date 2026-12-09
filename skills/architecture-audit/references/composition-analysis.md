@@ -115,7 +115,11 @@ For every `root` row in `data/module_map.tsv`:
   The script sets aside package markers and index files by name
   (`indexFiles`): put back each one that holds more than re-exports or
   package marking (an entry point, an app factory such as Flask's
-  `create_app` in `__init__.py`). Remove any other file on either side
+  `create_app` in `__init__.py`). Each entry carries its `directory` and
+  that directory's `rootFiles` and `otherFiles` counts, as `directories`
+  counts them (without the index files and the `--fixed-location` files); a put-back file adds one to the side of its module (the root's
+  side for a root file), also in a directory that was not listed as mixed.
+  Remove any other file on either side
   that only re-exports (a Dart barrel). Recount the smaller side after
   either change (the other modules' side on a tie), say so, and use the
   recount from here on.
@@ -134,8 +138,9 @@ For every `root` row in `data/module_map.tsv`:
   files, count the imports of the root from `data/module_edges.tsv`
   against the recounted site files instead.
 
-**C2 sites** = non-composition files in the root + mixed-directory sites +
-files counted as imported only by the root, each file once + imports of
+**C2 sites** = the union of non-composition files in the root,
+mixed-directory sites and files counted as imported only by the root,
+each file once (a file in two of these sets counts once), + imports of
 the root from outside it. Where the code sits counts here; what a shared,
 global-service, foundation or contract module holds is judged under AP1,
 wherever it sits.

@@ -90,7 +90,7 @@ from dataclasses import dataclass, field
 
 # sha256 of this file, with line endings normalised to \n and the hex below
 # replaced by 64 zeros; main() refuses to run an edited copy.
-SELF_DIGEST = '9fb0c8a39d1a04a9dc9809435400c533847aee9cce0cde1da1c5baccab2c22e3'
+SELF_DIGEST = 'f5e1b483fb48ff789ad96e1a144feffaf5980a08048f599747217440f29b8c66'
 SELF_DIGEST_LINE = re.compile(r"^SELF_DIGEST = '[0-9a-f]{64}'$", re.MULTILINE)
 
 # --- The standard ------------------------------------------------------------
@@ -1462,7 +1462,9 @@ def coupling_metrics(edges, modmap):
         feature_graph[a].add(b)
     names = set(modmap.modules)
     cycles = strongly_connected(names, allowed)
-    cycles_all = strongly_connected(names, graph)
+    root_names = {m.name for m in modmap.modules.values() if m.role == 'root'}
+    # An edge into the root always closes a cycle, since the root imports what it wires; R5 counts it.
+    cycles_all = strongly_connected(names - root_names, graph)
     permitted = [e for e in edges if e.kind is None]
     checked = [e for e in permitted if e.surface != 'unchecked']
     deep = [e for e in checked if e.surface == 'deep']
@@ -1603,9 +1605,13 @@ def root_placement(files, modmap, edges, fixed_location):
     for pattern in sorted(set(fixed_location) - matched):
         warn(f'--fixed-location {pattern!r} matches no handwritten mapped file in files.tsv')
     root_index_directories = {posixpath.dirname(path) for path, module in set_aside if module.role == 'root'}
-    index_files = [{'file': path, 'module': module.name} for path, module in set_aside
-                   if module.role == 'root' or posixpath.dirname(path) in root_index_directories
-                   or sides.get(posixpath.dirname(path), ((), ()))[0]]
+    index_files = []
+    for path, module in set_aside:
+        directory = posixpath.dirname(path)
+        root_files, other_files = sides.get(directory, ((), ()))
+        if module.role == 'root' or directory in root_index_directories or root_files:
+            index_files.append({'file': path, 'module': module.name, 'directory': directory or '.',
+                                'rootFiles': len(root_files), 'otherFiles': len(other_files)})
     directories, site_files = [], []
     for directory, (root_files, other_files) in sorted(sides.items()):
         if not root_files or not other_files:

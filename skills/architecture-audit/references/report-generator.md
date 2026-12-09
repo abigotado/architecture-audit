@@ -27,8 +27,8 @@ the script there are raw inputs of the earlier steps, and can be large.
 Also read `reports/.history/last_architecture_scores.json` if it exists
 (optional, read-only): it gives the Section 2 `Previous` line.
 - `step_*_module-map.md` - stack, documentation found, module table, mixed
-  modules, drivers, profile override, temporary-directory warning; drives
-  Section 7 and the Section 2 warning line.
+  modules, drivers, profile override, temporary-directory warning;
+  drives Section 7 and the Section 2 warning line.
 - `step_*_dependency-graph.md` and `data/metrics.json` - profile,
   coupling, violations, cycles, sizes, change locality, AP1, AP4 and AP5
   signals; drive Sections 1, 2, 3 and 4.
@@ -114,8 +114,8 @@ Maturity Band mapping:
 - One paragraph on what the score means for this codebase at its profile.
 - **Key Figures** from `data/metrics.json`: files, handwritten lines,
   modules, features and their physical share; feature-to-feature edges and
-  per feature; largest cycle over all edges; root share; largest
-  feature against the mean.
+  per feature; largest cycle over all edges, edges into the root left
+  out; root share; largest feature against the mean.
 - Up to the first three actions of the remediation plan, one line each,
   or the plan's one line when it has no action.
 - If `reports/.history/last_architecture_scores.json` exists, add
