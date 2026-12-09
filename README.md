@@ -6,7 +6,7 @@ writes a staged remediation plan.
 
 The skill comes from [Somnio AI Tools](https://github.com/somnio-software/somnio-ai-tools)
 and is kept in sync with it in both directions. This repository carries the
-latest version, including fixes that are still under review upstream, and
+latest version, which may run ahead of upstream with fixes still under review, and
 installs it on its own, without the Somnio CLI.
 
 ## What the audit does
@@ -101,18 +101,9 @@ to a Google Drive folder through a Drive connector; see
 
 ## Differences from upstream
 
-The skill matches Somnio AI Tools `main` plus these open upstream pull
-requests, merged together:
-
-- [#83](https://github.com/somnio-software/somnio-ai-tools/pull/83) clarify the report's project name and history
-- [#84](https://github.com/somnio-software/somnio-ai-tools/pull/84) close scoring gaps in cap, ratchet and containment
-- [#89](https://github.com/somnio-software/somnio-ai-tools/pull/89) count composition-root placement and wiring files the same way in every run
-- [#90](https://github.com/somnio-software/somnio-ai-tools/pull/90) judge the audit on code only, not on teams or ownership
-- [#95](https://github.com/somnio-software/somnio-ai-tools/pull/95) put cycles and direction first
-
-As each one merges upstream, `sync-upstream pull` brings it back here with
-nothing left over, and the list shrinks. Around the skill, this repository
-adds the standalone installer, the sync script, and a Python test for the
+The skill matches Somnio AI Tools `main` exactly; there are no open upstream
+pull requests carried here. Around the skill, this repository adds the
+standalone installer, the sync script, and a Python test for the
 metrics-script contract that upstream checks in its Dart CLI suite.
 
 ## Syncing with upstream
