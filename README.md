@@ -101,7 +101,7 @@ to a Google Drive folder through a Drive connector; see
 
 ## Differences from upstream
 
-The skill matches Somnio AI Tools `main` exactly; there are no open upstream
+The skill matches Somnio AI Tools `main` at `synced_commit` exactly; there are no open upstream
 pull requests carried here. Around the skill, this repository adds the
 standalone installer, the sync script, and a Python test for the
 metrics-script contract that upstream checks in its Dart CLI suite.
